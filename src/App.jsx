@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import Login from "./Login";
 import Register from "./Register";
+import Documents from "./Documents";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import "./App.css";
@@ -11,16 +12,10 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [token, setToken] = useState(localStorage.getItem("token"));
   const [showRegister, setShowRegister] = useState(false);
+  const [activeView, setActiveView] = useState("chat");
+  const [documentSource, setDocumentSource] = useState("shared");
   const handleLogin = (newToken) => {
     setToken(newToken);
-  };
-  const handleLogout = () => {
-    localStorage.removeItem("token");
-    const newSessionId = crypto.randomUUID();
-    localStorage.setItem("loan-session-id", newSessionId);
-    setSessionId(newSessionId);
-    setMessages([]);
-    setToken(null);
   };
 
   const [sessionId, setSessionId] = useState(() => {
@@ -34,46 +29,56 @@ function App() {
     return id;
   });
 
-useEffect(() => {
-  const loadChatHistory = async () => {
-    try {
-      const response = await fetch(
-        `http://localhost:5000/api/chat/session/${sessionId}`,
-        {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${token}`,
+  const handleLogout = useCallback(() => {
+    localStorage.removeItem("token");
+    const newSessionId = crypto.randomUUID();
+    localStorage.setItem("loan-session-id", newSessionId);
+    setSessionId(newSessionId);
+    setMessages([]);
+    setToken(null);
+    setActiveView("chat");
+  }, []);
+
+  useEffect(() => {
+    const loadChatHistory = async () => {
+      try {
+        const response = await fetch(
+          `http://localhost:5000/api/chat/session/${sessionId}`,
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
           },
-        },
-      );
+        );
 
-      if (response.status === 404) {
-        // New session — no database history yet
-        return;
+        if (response.status === 404) {
+          // New session — no database history yet
+          return;
+        }
+
+        if (!response.ok) {
+          console.error("Failed to load chat history");
+          return;
+        }
+
+        const data = await response.json();
+
+        setMessages(
+          data.messages.map((message) => ({
+            role: message.role,
+            content: message.content,
+          })),
+        );
+      } catch (error) {
+        console.error("Load chat history error:", error);
       }
+    };
 
-      if (!response.ok) {
-        console.error("Failed to load chat history");
-        return;
-      }
-
-      const data = await response.json();
-
-      setMessages(
-        data.messages.map((message) => ({
-          role: message.role,
-          content: message.content,
-        })),
-      );
-    } catch (error) {
-      console.error("Load chat history error:", error);
+    if (token && sessionId) {
+      loadChatHistory();
     }
-  };
-
-  if (token && sessionId) {
-    loadChatHistory();
-  }
-}, [token, sessionId]);
+  }, [token, sessionId]);
 
   const sendMessage = async () => {
     if (!message.trim() || loading) {
@@ -105,6 +110,7 @@ useEffect(() => {
         body: JSON.stringify({
           sessionId: sessionId,
           messages: updatedMessages,
+          source: documentSource,
         }),
       });
 
@@ -175,13 +181,9 @@ useEffect(() => {
       console.error("Failed to clear chat:", error);
     }
   };
-if (!token) {
+  if (!token) {
     if (showRegister) {
-      return (
-        <Register
-          onSwitchToLogin={() => setShowRegister(false)}
-        />
-      );
+      return <Register onSwitchToLogin={() => setShowRegister(false)} />;
     }
 
     return (
@@ -217,7 +219,37 @@ if (!token) {
           </div>
         </header>
 
-        <main className="messages">
+        <nav className="app-nav" aria-label="Assistant views">
+          <button
+            id="chat-tab"
+            className={
+              activeView === "chat" ? "app-nav-tab active" : "app-nav-tab"
+            }
+            type="button"
+            aria-pressed={activeView === "chat"}
+            onClick={() => setActiveView("chat")}
+          >
+            Chat
+          </button>
+          <button
+            id="documents-tab"
+            className={
+              activeView === "documents" ? "app-nav-tab active" : "app-nav-tab"
+            }
+            type="button"
+            aria-pressed={activeView === "documents"}
+            onClick={() => setActiveView("documents")}
+          >
+            My Documents
+          </button>
+        </nav>
+
+        <main
+          className={
+            activeView === "chat" ? "messages" : "messages chat-panel-hidden"
+          }
+          id="chat-panel"
+        >
           {messages.length === 0 && (
             <div className="welcome">
               <h2>How can I help you?</h2>
@@ -281,19 +313,46 @@ if (!token) {
           )}
         </main>
 
-        <div className="input-area">
-          <textarea
-            value={message}
-            onChange={(event) => setMessage(event.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Ask something about loans..."
-            rows="2"
-          />
+        <div
+          className={
+            activeView === "chat"
+              ? "chat-composer"
+              : "chat-composer chat-panel-hidden"
+          }
+        >
+          <div className="chat-source-control">
+            <label htmlFor="document-source">Search sources</label>
+            <select
+              id="document-source"
+              value={documentSource}
+              onChange={(event) => setDocumentSource(event.target.value)}
+            >
+              <option value="shared">Shared Demo Policy</option>
+              <option value="private">My Uploaded Documents</option>
+              <option value="all">All Available Documents</option>
+            </select>
+          </div>
 
-          <button onClick={sendMessage} disabled={loading || !message.trim()}>
-            {loading ? "Thinking..." : "Send"}
-          </button>
+          <div className="input-area">
+            <textarea
+              value={message}
+              onChange={(event) => setMessage(event.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask something about loans..."
+              rows="2"
+            />
+
+            <button onClick={sendMessage} disabled={loading || !message.trim()}>
+              {loading ? "Thinking..." : "Send"}
+            </button>
+          </div>
         </div>
+
+        <Documents
+          active={activeView === "documents"}
+          token={token}
+          onUnauthorized={handleLogout}
+        />
       </div>
     </div>
   );

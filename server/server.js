@@ -6,6 +6,7 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import pool from "./db.js";
 import { retrieveRelevantChunks } from "./retrieveDocuments.js";
+import { createChatHandler } from "./chatHandler.js";
 import { authMiddleware } from "./auth.js";
 import { createDocumentsRouter } from "./documentsRouter.js";
 import {
@@ -168,9 +169,7 @@ function validateEligibilityInputs(salary, existingEMI, requiredEMI) {
 
 app.get("/api/test-db", async (req, res) => {
   try {
-    const result = await pool.query(
-      "SELECT NOW() AS current_time"
-    );
+    const result = await pool.query("SELECT NOW() AS current_time");
 
     res.json({
       message: "Database connected successfully",
@@ -196,7 +195,7 @@ function executeTool(toolName, args) {
     const validationError = validateEMIInputs(
       args.principal,
       args.annualRate,
-      args.years
+      args.years,
     );
 
     if (validationError) {
@@ -205,18 +204,14 @@ function executeTool(toolName, args) {
       };
     }
 
-    return calculateEMI(
-      args.principal,
-      args.annualRate,
-      args.years
-    );
+    return calculateEMI(args.principal, args.annualRate, args.years);
   }
 
   if (toolName === "check_loan_eligibility") {
     const validationError = validateEligibilityInputs(
       args.salary,
       args.existingEMI,
-      args.requiredEMI
+      args.requiredEMI,
     );
 
     if (validationError) {
@@ -418,25 +413,58 @@ app.get("/api/chat/session/:sessionId", authMiddleware, async (req, res) => {
     });
   }
 });
+const handleSourceAwareChat = createChatHandler({
+  database: pool,
+  retrieveChunks: retrieveRelevantChunks,
+  createCompletion: ({ messages: chatMessages, tools: availableTools }) =>
+    client.chat.completions.create({
+      model: "openai/gpt-oss-20b",
+      messages: chatMessages,
+      tools: availableTools,
+      tool_choice: "auto",
+    }),
+  tools,
+  executeTool,
+  formatEligibilityExplanation,
+});
+
 app.post("/api/chat", authMiddleware, async (req, res) => {
   try {
+    if (Object.hasOwn(req.body ?? {}, "source")) {
+      return handleSourceAwareChat(req, res);
+    }
+
     const userId = req.user.userId;
     const { sessionId, messages } = req.body ?? {};
-    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (typeof sessionId !== "string" || !uuidPattern.test(sessionId)) {
-      return res.status(400).json({ error: "A valid session UUID is required" });
+      return res
+        .status(400)
+        .json({ error: "A valid session UUID is required" });
     }
-    if (!Array.isArray(messages) || messages.length === 0 ||
-        messages.some((message) => !message ||
+    if (
+      !Array.isArray(messages) ||
+      messages.length === 0 ||
+      messages.some(
+        (message) =>
+          !message ||
           !["user", "assistant"].includes(message.role) ||
-          typeof message.content !== "string" || !message.content.trim()) ||
-        messages[messages.length - 1].role !== "user") {
+          typeof message.content !== "string" ||
+          !message.content.trim(),
+      ) ||
+      messages[messages.length - 1].role !== "user"
+    ) {
       return res.status(400).json({
-        error: "Messages must contain non-empty user or assistant text and end with a user message",
+        error:
+          "Messages must contain non-empty user or assistant text and end with a user message",
       });
     }
     // Forward only supported fields, excluding client-supplied tool metadata.
-    const validatedMessages = messages.map(({ role, content }) => ({ role, content }));
+    const validatedMessages = messages.map(({ role, content }) => ({
+      role,
+      content,
+    }));
     // Concurrent first requests can safely attempt to create the same session.
     await pool.query(
       `INSERT INTO chat_sessions (id, user_id)
@@ -450,7 +478,8 @@ app.post("/api/chat", authMiddleware, async (req, res) => {
     if (session.rows.length === 0) {
       return res.status(404).json({ error: "Chat session not found" });
     }
-    const latestUserMessage = validatedMessages[validatedMessages.length - 1].content;
+    const latestUserMessage =
+      validatedMessages[validatedMessages.length - 1].content;
     if (latestUserMessage) {
       await pool.query(
         `INSERT INTO messages
@@ -466,7 +495,10 @@ app.post("/api/chat", authMiddleware, async (req, res) => {
     let referenceRetrievalUnavailable = false;
     if (isLoanPolicyQuestion(latestUserMessage)) {
       try {
-        const relevantChunks = await retrieveRelevantChunks(latestUserMessage, 3);
+        const relevantChunks = await retrieveRelevantChunks(
+          latestUserMessage,
+          3,
+        );
         referenceContext = relevantChunks
           .map(
             (chunk, index) =>
